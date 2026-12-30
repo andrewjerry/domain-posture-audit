@@ -1,0 +1,67 @@
+{
+  "name": "domain-posture-audit",
+  "version": "0.0.0",
+  "description": "Zero-dependency domain, DNS/SPF/DMARC/DKIM/CAA/MTA-STS, RDAP, HTTP hygiene, TLS, and DNS cutover posture auditor.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "domain-posture-audit": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node/index.d.ts",
+      "default": "./dist/node/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andrewjerry/domain-posture-audit.git"
+  },
+  "homepage": "https://github.com/andrewjerry/domain-posture-audit#readme",
+  "bugs": {
+    "url": "https://github.com/andrewjerry/domain-posture-audit/issues"
+  },
+  "keywords": [
+    "dns",
+    "spf",
+    "dmarc",
+    "dkim",
+    "caa",
+    "mta-sts",
+    "rdap",
+    "tls",
+    "hsts",
+    "csp",
+    "doh",
+    "security",
+    "audit",
+    "zero-dependency"
+  ],
+  "scripts": {
+    "lint": "node scripts/lint.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "quickstart": "node examples/quickstart.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
