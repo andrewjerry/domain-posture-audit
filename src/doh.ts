@@ -2,6 +2,7 @@ import { parseCaaTextValue, type CaaRecord, type DnsResolverLike, type MxRecord 
 import { DEFAULT_USER_AGENT } from "./domain.js";
 
 export const DEFAULT_DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
+export const DEFAULT_MAX_DOH_RESPONSE_BYTES = 262_144;
 
 export interface DohAnswer {
   name?: string;
@@ -20,6 +21,8 @@ export interface DohClientOptions {
   fetchFn?: typeof fetch;
   timeoutMs?: number;
   userAgent?: string;
+  allowInsecureHttp?: boolean;
+  maxResponseBytes?: number;
 }
 
 export type DohRecordType = "NS" | "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "CAA";
@@ -42,11 +45,75 @@ function normalizeHost(raw: string): string {
   return raw.trim().toLowerCase().replace(/\.$/, "");
 }
 
+function validateDohEndpoint(endpoint: string, allowInsecureHttp: boolean): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw new Error(`Invalid DoH endpoint URL: ${endpoint}`);
+  }
+  if (parsed.protocol === "https:") return endpoint;
+  if (allowInsecureHttp && parsed.protocol === "http:") return endpoint;
+  throw new Error(
+    `DoH endpoint must use https: (got ${parsed.protocol}); pass allowInsecureHttp: true only for local tests`,
+  );
+}
+
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const contentLength = res.headers?.get?.("content-length");
+  if (contentLength) {
+    const parsedLength = Number.parseInt(contentLength, 10);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      throw new Error(`DoH response exceeds maxResponseBytes (${parsedLength} > ${maxBytes})`);
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel();
+            throw new Error(`DoH response exceeds maxResponseBytes (${total} > ${maxBytes})`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(combined);
+  }
+
+  const text = await res.text();
+  const byteLength = new TextEncoder().encode(text).byteLength;
+  if (byteLength > maxBytes) {
+    throw new Error(`DoH response exceeds maxResponseBytes (${byteLength} > ${maxBytes})`);
+  }
+  return text;
+}
+
 export function createDohResolver(options: DohClientOptions = {}): DnsResolverLike {
-  const endpoint = options.endpoint ?? DEFAULT_DOH_ENDPOINT;
+  const endpoint = validateDohEndpoint(
+    options.endpoint ?? DEFAULT_DOH_ENDPOINT,
+    options.allowInsecureHttp ?? false,
+  );
   const fetchFn = options.fetchFn ?? fetch;
   const timeoutMs = options.timeoutMs ?? 5000;
   const userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
+  const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_DOH_RESPONSE_BYTES;
 
   async function query(name: string, type: DohRecordType): Promise<DohAnswer[]> {
     const separator = endpoint.includes("?") ? "&" : "?";
@@ -60,7 +127,8 @@ export function createDohResolver(options: DohClientOptions = {}): DnsResolverLi
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return [];
-    const data = (await res.json()) as DohResponse;
+    const text = await readBoundedText(res, maxResponseBytes);
+    const data = JSON.parse(text) as DohResponse;
     return Array.isArray(data.Answer) ? data.Answer : [];
   }
 
