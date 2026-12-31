@@ -1,4 +1,5 @@
 import {
+  DEFAULT_DKIM_SELECTORS,
   auditDomain,
   captureDnsSnapshot,
   createDohResolver,
@@ -21,10 +22,7 @@ const BROKEN_CUTOVER_BASELINE = {
       { priority: 10, exchange: "mail.example.org" },
       { priority: 20, exchange: "mail2.example.org" },
     ],
-    txt: [
-      "google-site-verification=example-verify-001",
-      "v=spf1 include:_spf.example.org -all",
-    ],
+    txt: ["google-site-verification=example-verify-001", "v=spf1 include:_spf.example.org -all"],
     dmarcTxt: ["v=DMARC1; p=reject; rua=mailto:dmarc@example.com"],
     mtaStsTxt: ["v=STSv1; id=20261201"],
     caa: [{ flags: 0, tag: "issue", value: "letsencrypt.org" }],
@@ -51,10 +49,7 @@ const BROKEN_CUTOVER_TARGET = {
     cname: [],
     wwwCname: ["example.com"],
     mx: [],
-    txt: [
-      "google-site-verification=example-verify-001",
-      "v=spf1 include:_spf.example.org +all",
-    ],
+    txt: ["google-site-verification=example-verify-001", "v=spf1 include:_spf.example.org +all"],
     dmarcTxt: ["v=DMARC1; p=reject; rua=mailto:dmarc@example.com"],
     mtaStsTxt: ["v=STSv1; id=20261201"],
     caa: [{ flags: 0, tag: "issue", value: "letsencrypt.org" }],
@@ -70,16 +65,17 @@ const BROKEN_CUTOVER_TARGET = {
   },
 };
 
-const SEVERITY_BADGE_CLASS = {
-  critical: "badge-critical",
-  high: "badge-high",
-  medium: "badge-medium",
-  low: "badge-low",
-  info: "badge-info",
-  pass: "badge-pass",
-  fail: "badge-fail",
-  warn: "badge-warn",
-};
+const byId = (id) => document.getElementById(id);
+const domainInput = byId("domain-input");
+const baseline = byId("baseline-json");
+const target = byId("target-json");
+const audit = byId("audit");
+const cutover = byId("cutover");
+const submit = byId("audit-submit");
+const records = byId("record-list");
+const expand = byId("expand");
+const exampleTarget = JSON.stringify(BROKEN_CUTOVER_TARGET, null, 2);
+const exampleBaseline = JSON.stringify(BROKEN_CUTOVER_BASELINE, null, 2);
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -88,344 +84,404 @@ function el(tag, className, text) {
   return node;
 }
 
-function setStatus(node, message, tone = "neutral") {
-  node.textContent = message;
-  node.className = "status";
-  if (tone === "error") node.classList.add("status-error");
-  if (tone === "ok") node.classList.add("status-ok");
+function status(id, text = "", error = false) {
+  const node = byId(id);
+  node.classList.toggle("error", error);
+  node.textContent = text;
 }
 
-function updateCliCommand(domain) {
-  const cliEl = document.getElementById("cli-command");
-  const safe = validatePublicDomain(domain);
-  cliEl.textContent = safe
-    ? `npx domain-posture-audit audit ${safe} --fail-on high`
-    : "# Enter a valid public domain to build the CLI command";
+function showHeading(heading) {
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ block: "start" });
 }
 
-async function copyText(text, statusNode, okMessage) {
-  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-    statusNode.textContent = "Clipboard API unavailable in this browser context. Select and copy manually.";
+function updateCommand() {
+  const domain = validatePublicDomain(domainInput.value);
+  byId("cli-command").textContent = !domain
+    ? "Enter a public domain to get the CLI command."
+    : cutover.hidden
+      ? `npx domain-posture-audit audit ${domain} --fail-on high`
+      : `npx domain-posture-audit snapshot ${domain} > before.json`;
+  byId("copy-cli-btn").disabled = !domain;
+  status("copy-cli-status");
+}
+
+function enableCopy(button, source, message) {
+  byId(button).addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(byId(source).textContent);
+      status(message, "Copied.");
+    } catch {
+      if (source === "cutover-markdown") byId("report").open = true;
+      status(message, "Clipboard unavailable. Select the text and copy it manually.", true);
+    }
+  });
+}
+
+// The core normalizes answers and treats resolver failures as empty sets.
+// Observe the same bounded stream to show raw data and detect incomplete runs.
+async function lookup(domain, capture) {
+  const queries = new Map();
+  const resolver = createDohResolver({
+    async fetchFn(url, { signal }) {
+      const params = new URL(url).searchParams;
+      const key = `${params.get("type")} ${params.get("name")}`;
+      queries.set(key, null);
+      const response = await fetch(url, {
+        signal,
+        credentials: "omit",
+        redirect: "error",
+        headers: { Accept: "application/dns-json" },
+      });
+      if (!response.ok || !response.body) return response;
+      const decoder = new TextDecoder();
+      let text = "";
+      const body = response.body.pipeThrough(
+        new TransformStream({
+          transform(chunk, controller) {
+            controller.enqueue(chunk);
+            text += decoder.decode(chunk, { stream: true });
+          },
+          flush() {
+            const data = JSON.parse(text + decoder.decode());
+            if (!data.TC && (data.Status === 0 || data.Status === 3)) {
+              queries.set(key, data);
+            }
+          },
+        }),
+      );
+      return new Response(body, { headers: response.headers });
+    },
+  });
+
+  const result = capture
+    ? await captureDnsSnapshot(domain, { resolver })
+    : await auditDomain(domain, { resolver, includeHttp: false, includeRdap: false });
+  const failures = [...queries.values()].filter((q) => !q).length;
+  if (failures) {
+    throw new Error(
+      `Cloudflare DNS lookup incomplete (${failures} of ${queries.size} queries failed). Try again.`,
+    );
+  }
+  if (queries.get(`A ${result.domain}`)?.Status === 3) {
+    throw new Error(`Cloudflare returned NXDOMAIN for ${result.domain}. Check the domain and try again.`);
+  }
+  return { result, queries };
+}
+
+function findingRow({ code, id, severity, summary, category }) {
+  const li = el("li");
+  li.append(
+    el("span", `mono severity ${severity}`, severity),
+    el("p", "", summary),
+    el("code", "", category ? `${category} / ${code}` : id),
+  );
+  return li;
+}
+
+function renderRecords(result, queries) {
+  const { domain, spf, dmarc, mtaSts, dkimSelectorsFound } = result;
+  const rows = [];
+  function add(label, value, keys, include = () => true) {
+    const row = el("details");
+    const summary = el("summary");
+    summary.append(el("span", "", label), el("code", "", value || "None returned"));
+    const answers = el("pre");
+    for (const key of keys) {
+      const data = (queries.get(key)?.Answer ?? []).filter(include);
+      if (!data.length) continue;
+      answers.append(el("span", "mono", key));
+      for (const answer of data) answers.append(el("code", "", answer.data));
+    }
+    if (!answers.childElementCount) {
+      answers.textContent =
+        label === "DKIM"
+          ? `No TXT or CNAME answers for these selectors: ${DEFAULT_DKIM_SELECTORS.join(", ")}`
+          : `No matching records for ${keys[0]}`;
+    }
+    row.append(summary, answers);
+    rows.push(row);
+  }
+  const spfValue = spf.record
+    ? `${spf.lookupCount ?? "?"}/10 lookups${spf.allQualifier ? " · " + spf.allQualifier + "all" : ""}`
+    : "Missing";
+  const txtKeys = [...queries.keys()].filter(
+    (key) =>
+      key.startsWith("TXT ") &&
+      !key.includes("._domainkey.") &&
+      !key.startsWith("TXT _dmarc.") &&
+      !key.startsWith("TXT _mta-sts."),
+  );
+  add("SPF", spfValue, txtKeys, (answer) => /^"?v=spf1\b/i.test(answer.data));
+  add("DMARC", !dmarc.record ? "Missing" : dmarc.valid ? `p=${dmarc.policy}` : "Invalid", [
+    `TXT _dmarc.${domain}`,
+  ]);
+  const selectors =
+    dkimSelectorsFound.join(", ") || `None of ${DEFAULT_DKIM_SELECTORS.length} common selectors found`;
+  add(
+    "DKIM",
+    selectors,
+    [...queries.keys()].filter((key) => key.includes("._domainkey.")),
+  );
+  const mxKey = `MX ${domain}`;
+  const nullMx = queries.get(mxKey)?.Answer?.some((a) => a.data === "0 .");
+  add(
+    "MX",
+    nullMx ? "0 . (null MX)" : result.mxRecords.map((r) => `${r.priority} ${r.exchange}`).join(", "),
+    [mxKey],
+  );
+  add("MTA-STS", !mtaSts.record ? "Missing" : mtaSts.valid ? `id=${mtaSts.id}` : "Invalid", [
+    `TXT _mta-sts.${domain}`,
+  ]);
+  add("NS", result.nameservers.join(", "), [`NS ${result.apexDomain}`]);
+  add("A", result.aRecords.join(", "), [`A ${domain}`]);
+  add("AAAA", result.aaaaRecords.join(", "), [`AAAA ${domain}`]);
+  add("CNAME", result.wwwCnames.join(", "), [`CNAME www.${domain}`]);
+  add("CAA", result.caaRecords.map((r) => `${r.flags} ${r.tag} ${r.value}`).join(", "), [`CAA ${domain}`]);
+  const txtKey = `TXT ${domain}`;
+  const txtCount = queries.get(txtKey)?.Answer?.filter((a) => a.type === 16).length ?? 0;
+  add("TXT", `${txtCount} ${txtCount === 1 ? "record" : "records"}`, [txtKey]);
+  records.replaceChildren(...rows);
+  expand.textContent = "Expand all";
+}
+
+function renderAudit({ result, queries }) {
+  byId("audit-heading").textContent = result.domain;
+  const time = new Date(result.scannedAt).toLocaleString();
+  byId("audit-meta").replaceChildren(
+    el("li", "", time),
+    el("li", "", `Apex · ${result.apexDomain}`),
+    el("li", "", `DNS host · ${result.dnsHost ?? "unknown"}`),
+    el("li", "", `Email provider · ${result.detectedEmailProvider ?? "unknown"}`),
+  );
+  byId("finding-count").textContent = result.findings.length;
+  const rows = result.findings.map(findingRow);
+  if (!rows.length) rows.push(el("li", "empty", "No DNS or email findings."));
+  byId("audit-findings").replaceChildren(...rows);
+  renderRecords(result, queries);
+  audit.hidden = false;
+  showHeading(byId("audit-heading"));
+}
+
+function resetDiff() {
+  byId("cutover-results").hidden = true;
+  byId("report").open = false;
+  status("copy-md-status");
+  status("snapshot-source");
+  status("cutover-status");
+  baseline.removeAttribute("aria-invalid");
+  target.removeAttribute("aria-invalid");
+}
+
+function parseSnapshot(field, name) {
+  const invalid = (message) => {
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+    throw new Error(`${name} snapshot: ${message}`);
+  };
+  let value;
+  try {
+    value = JSON.parse(field.value);
+  } catch {
+    invalid("Paste valid JSON from the snapshot command.");
+  }
+  const { domain, records, emailSummary } = value ?? {};
+  if (
+    value?.schemaVersion !== 1 ||
+    typeof domain !== "string" ||
+    !domain.trim() ||
+    !records ||
+    !emailSummary
+  ) {
+    invalid("Use a version 1 snapshot with domain, records and emailSummary.");
+  }
+  const strings = (items) => Array.isArray(items) && items.every((item) => typeof item === "string");
+  for (const key of ["ns", "a", "aaaa", "cname", "wwwCname", "txt"]) {
+    if (!strings(records[key])) invalid(`Check records.${key}. Expected an array of strings.`);
+  }
+  for (const key of ["spfRecords", "dmarcRecords", "dkimSelectors"]) {
+    if (!strings(emailSummary[key])) invalid(`Check emailSummary.${key}. Expected an array of strings.`);
+  }
+  if (
+    !Array.isArray(records.mx) ||
+    !records.mx.every((mx) => typeof mx?.exchange === "string" && Number.isInteger(mx.priority))
+  ) {
+    invalid("Check records.mx. Each entry needs a priority and an exchange.");
+  }
+  if (
+    !strings(records.mtaStsTxt ?? []) ||
+    !Array.isArray(records.caa ?? []) ||
+    records.caa?.some(
+      (r) => !Number.isInteger(r?.flags) || typeof r.tag !== "string" || typeof r.value !== "string",
+    )
+  ) {
+    invalid("Check records.caa and records.mtaStsTxt against the CLI output.");
+  }
+  return value;
+}
+
+function compare(example = false) {
+  resetDiff();
+  try {
+    const before = parseSnapshot(baseline, "Baseline");
+    const after = parseSnapshot(target, "Target");
+    if (before.domain.toLowerCase() !== after.domain.toLowerCase()) {
+      target.setAttribute("aria-invalid", "true");
+      target.focus();
+      throw new Error(`The domains differ. Paste a target snapshot for ${before.domain}.`);
+    }
+    const diff = diffDnsCutover(before, after);
+    const failures = diff.checks.filter((check) => check.severity === "fail").length;
+    const banner = byId("cutover-banner");
+    banner.textContent = failures ? `${failures} of ${diff.checks.length} checks failed` : "No failed checks";
+    byId("cutover-checks").replaceChildren(...diff.checks.map(findingRow));
+    byId("changes").hidden = !diff.webChanges.length;
+    byId("change-count").textContent = diff.webChanges.length;
+    byId("cutover-web-changes").replaceChildren(
+      ...diff.webChanges.map((change) => {
+        const li = el("li");
+        const added = change.split(":")[0].endsWith(" added");
+        li.append(
+          el("span", `mono severity ${added ? "added" : "fail"}`, added ? "Added" : "Removed"),
+          el("code", "", change.replace(/ (added|removed): /, " ")),
+        );
+        return li;
+      }),
+    );
+    byId("cutover-markdown").textContent = renderDnsCutoverMarkdown(diff, before.domain);
+    byId("cutover-results").hidden = false;
+    if (baseline.value === exampleBaseline && target.value === exampleTarget) {
+      status(
+        "snapshot-source",
+        "Example data. The cutover drops both MX records and allows all senders in SPF.",
+      );
+    }
+    status("cutover-status", `Compared snapshots for ${before.domain}.`);
+    if (!example) showHeading(banner);
+  } catch (error) {
+    status("cutover-status", error.message, true);
+  }
+}
+
+function loadExample() {
+  baseline.value = exampleBaseline;
+  target.value = exampleTarget;
+  compare(true);
+}
+
+function clearAudit() {
+  audit.hidden = true;
+  byId("audit-heading").textContent = "";
+  domainInput.removeAttribute("aria-invalid");
+  status("audit-status");
+  updateCommand();
+}
+
+function setMode(diff) {
+  cutover.hidden = !diff;
+  byId("samples").hidden = diff;
+  byId("to-snapshots").hidden = !diff;
+  byId("audit-mode").setAttribute("aria-pressed", String(!diff));
+  byId("diff-mode").setAttribute("aria-pressed", String(diff));
+  submit.querySelector("span").textContent = diff ? "Capture baseline" : "Run audit";
+  audit.hidden = diff || !byId("audit-heading").textContent;
+  domainInput.removeAttribute("aria-invalid");
+  status("audit-status");
+  updateCommand();
+}
+
+async function run(event) {
+  event.preventDefault();
+  if (submit.disabled) return;
+  const capture = !cutover.hidden;
+  const domain = validatePublicDomain(domainInput.value);
+  if (!capture) clearAudit();
+  if (!domain) {
+    status(
+      "audit-status",
+      "Enter a public domain such as example.com. Local names and IP addresses aren’t supported.",
+      true,
+    );
+    domainInput.setAttribute("aria-invalid", "true");
+    domainInput.focus();
     return;
   }
+  if (
+    capture &&
+    baseline.value.trim() &&
+    baseline.value !== exampleBaseline &&
+    !window.confirm("Replace the current baseline with a live snapshot?")
+  )
+    return;
+  const controls = document.querySelectorAll(".hero button, #cutover button");
+  controls.forEach((control) => {
+    control.disabled = true;
+  });
+  domainInput.readOnly = baseline.readOnly = target.readOnly = true;
+  status("audit-status", `Querying Cloudflare for ${domain}…`);
   try {
-    await navigator.clipboard.writeText(text);
-    statusNode.textContent = okMessage;
-  } catch {
-    statusNode.textContent = "Copy failed. Select and copy the text manually.";
-  }
-}
-
-function makeMetricCard(label, value) {
-  const card = el("div", "metric-card");
-  card.append(el("div", "metric-label", label));
-  card.append(el("div", "metric-value", value));
-  return card;
-}
-
-function makeMetaItem(label, value) {
-  const item = el("div", "meta-item");
-  item.append(el("span", "meta-key", `${label}:`));
-  item.append(el("span", "meta-val", value));
-  return item;
-}
-
-function formatSpfMetric(spf) {
-  if (!spf.record) return "Missing";
-  const count = spf.lookupCount === null ? "?" : String(spf.lookupCount);
-  const suffix = spf.allQualifier ? ` (${spf.allQualifier}all)` : "";
-  return `${count}/10${suffix}`;
-}
-
-function formatDmarcMetric(dmarc) {
-  if (!dmarc.record) return "Missing";
-  if (!dmarc.valid) return "Invalid";
-  return `p=${dmarc.policy ?? "none"}`;
-}
-
-function formatCaaMetric(caaRecords) {
-  if (!caaRecords || caaRecords.length === 0) return "None";
-  return `${caaRecords.length} record${caaRecords.length === 1 ? "" : "s"}`;
-}
-
-function formatMtaStsMetric(mtaSts) {
-  if (!mtaSts.record) return "Missing";
-  return mtaSts.valid ? `Valid (${mtaSts.id ?? "no id"})` : "Invalid";
-}
-
-function renderAuditResult(result) {
-  const resultsEl = document.getElementById("audit-results");
-  const metricsEl = document.getElementById("audit-metrics");
-  const metaEl = document.getElementById("audit-meta");
-  const findingsEl = document.getElementById("audit-findings");
-
-  metricsEl.replaceChildren(
-    makeMetricCard("SPF lookups", formatSpfMetric(result.spf)),
-    makeMetricCard("DMARC policy", formatDmarcMetric(result.dmarc)),
-    makeMetricCard(
-      "DKIM selectors",
-      result.dkimSelectorsFound.length > 0 ? result.dkimSelectorsFound.join(", ") : "None found",
-    ),
-    makeMetricCard("CAA", formatCaaMetric(result.caaRecords)),
-    makeMetricCard("MTA-STS", formatMtaStsMetric(result.mtaSts)),
-  );
-
-  const metaItems = [
-    makeMetaItem("Domain", result.domain),
-    makeMetaItem("Apex", result.apexDomain),
-    makeMetaItem("NS", result.nameservers.length > 0 ? result.nameservers.join(", ") : "None"),
-    makeMetaItem(
-      "A / AAAA",
-      [...result.aRecords, ...result.aaaaRecords].length > 0
-        ? [...result.aRecords, ...result.aaaaRecords].join(", ")
-        : "None",
-    ),
-    makeMetaItem(
-      "MX",
-      result.mxRecords.length > 0
-        ? result.mxRecords.map((r) => `${r.priority} ${r.exchange}`).join(", ")
-        : "None",
-    ),
-    makeMetaItem("DNS host", result.dnsHost ?? "Unknown"),
-    makeMetaItem("Email provider", result.detectedEmailProvider ?? "Unknown"),
-  ];
-  if (result.caaRecords.length > 0) {
-    metaItems.push(
-      makeMetaItem(
-        "CAA values",
-        result.caaRecords.map((r) => `${r.flags} ${r.tag} ${r.value}`).join("; "),
-      ),
-    );
-  }
-  metaEl.replaceChildren(...metaItems);
-
-  findingsEl.replaceChildren();
-  if (result.findings.length === 0) {
-    const empty = el("li", "finding-item");
-    empty.append(el("span", "badge badge-pass", "ok"));
-    const body = el("div", "finding-body");
-    body.append(el("p", "finding-summary", "No DNS or email findings reported in browser mode."));
-    empty.append(body);
-    findingsEl.append(empty);
-  } else {
-    for (const finding of result.findings) {
-      const li = el("li", "finding-item");
-      const badgeClass = SEVERITY_BADGE_CLASS[finding.severity] ?? "badge-info";
-      li.append(el("span", `badge ${badgeClass}`, finding.severity));
-
-      const body = el("div", "finding-body");
-      const head = el("div", "finding-head");
-      head.append(el("span", "finding-code", finding.code));
-      head.append(el("span", "finding-cat", finding.category));
-      body.append(head);
-      body.append(el("p", "finding-summary", finding.summary));
-      li.append(body);
-      findingsEl.append(li);
-    }
-  }
-
-  resultsEl.hidden = false;
-}
-
-function isPlainObject(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseSnapshotJson(text, label) {
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (err) {
-    throw new Error(`${label} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  if (!isPlainObject(parsed) || !isPlainObject(parsed.records) || !isPlainObject(parsed.emailSummary)) {
-    throw new Error(
-      `${label} must be a DnsSnapshotRecord object with "records" and "emailSummary" objects.`,
-    );
-  }
-  return parsed;
-}
-
-function renderCutoverDiff() {
-  const baselineText = document.getElementById("baseline-json").value;
-  const targetText = document.getElementById("target-json").value;
-  const statusEl = document.getElementById("cutover-status");
-  const resultsEl = document.getElementById("cutover-results");
-  const bannerEl = document.getElementById("cutover-banner");
-  const checksEl = document.getElementById("cutover-checks");
-  const webWrapEl = document.getElementById("cutover-web-changes-wrap");
-  const webChangesEl = document.getElementById("cutover-web-changes");
-  const mdEl = document.getElementById("cutover-markdown");
-
-  try {
-    const baseline = parseSnapshotJson(baselineText, "Baseline snapshot");
-    const target = parseSnapshotJson(targetText, "Target snapshot");
-    const domain =
-      typeof baseline.domain === "string" && baseline.domain.trim()
-        ? baseline.domain.trim()
-        : typeof target.domain === "string" && target.domain.trim()
-          ? target.domain.trim()
-          : "unknown";
-
-    const diff = diffDnsCutover(baseline, target);
-    const markdown = renderDnsCutoverMarkdown(diff, domain);
-
-    bannerEl.className = `diff-banner ${diff.ok ? "diff-banner-pass" : "diff-banner-fail"}`;
-    bannerEl.textContent = diff.ok
-      ? `PASS: email and verification records preserved for ${domain}`
-      : `FAIL: email or verification regression detected for ${domain}`;
-
-    checksEl.replaceChildren();
-    for (const check of diff.checks) {
-      const li = el("li", "finding-item");
-      const badgeClass = SEVERITY_BADGE_CLASS[check.severity] ?? "badge-info";
-      li.append(el("span", `badge ${badgeClass}`, check.severity));
-      const body = el("div", "finding-body");
-      const head = el("div", "finding-head");
-      head.append(el("span", "finding-code", check.id));
-      body.append(head);
-      body.append(el("p", "finding-summary", check.summary));
-      li.append(body);
-      checksEl.append(li);
-    }
-
-    if (diff.webChanges.length > 0) {
-      webChangesEl.replaceChildren(...diff.webChanges.map((change) => el("li", "", change)));
-      webWrapEl.hidden = false;
+    const data = await lookup(domainInput.value, capture);
+    status("audit-status");
+    if (capture) {
+      resetDiff();
+      baseline.value = JSON.stringify(data.result, null, 2);
+      const useBaseline = !target.value.trim() || target.value === exampleTarget;
+      if (useBaseline) target.value = baseline.value;
+      status(
+        "snapshot-source",
+        `Captured ${domain}. ${useBaseline ? "Edit the copy in Target or paste the new snapshot." : "Review the target before comparing."}`,
+      );
+      showHeading(byId("snapshots"));
     } else {
-      webChangesEl.replaceChildren();
-      webWrapEl.hidden = true;
+      renderAudit(data);
     }
-
-    mdEl.textContent = markdown;
-    resultsEl.hidden = false;
-    setStatus(
-      statusEl,
-      `Diff complete for ${domain}: ok=${String(diff.ok)}, checks=${diff.checks.length}, webChanges=${diff.webChanges.length}.`,
-      diff.ok ? "ok" : "error",
-    );
-  } catch (err) {
-    resultsEl.hidden = true;
-    setStatus(statusEl, err instanceof Error ? err.message : String(err), "error");
-  }
-}
-
-function loadDemoSnapshots() {
-  document.getElementById("baseline-json").value = JSON.stringify(BROKEN_CUTOVER_BASELINE, null, 2);
-  document.getElementById("target-json").value = JSON.stringify(BROKEN_CUTOVER_TARGET, null, 2);
-  renderCutoverDiff();
-}
-
-async function runLiveAudit(rawDomain) {
-  const statusEl = document.getElementById("audit-status");
-  const resultsEl = document.getElementById("audit-results");
-  const submitBtn = document.getElementById("audit-submit");
-
-  submitBtn.disabled = true;
-  updateCliCommand(rawDomain);
-  setStatus(statusEl, `Querying Cloudflare DoH for ${rawDomain.trim() || "(empty)"}...`);
-
-  try {
-    const resolver = createDohResolver();
-    const result = await auditDomain(rawDomain, {
-      resolver,
-      includeHttp: false,
-      includeRdap: false,
-    });
-    renderAuditResult(result);
-    updateCliCommand(result.domain);
-    setStatus(
-      statusEl,
-      `Audited ${result.domain} (${result.findings.length} finding${result.findings.length === 1 ? "" : "s"}). HTTP, RDAP, and TLS checks skipped in browser mode.`,
-      "ok",
-    );
-  } catch (err) {
-    resultsEl.hidden = true;
-    const message = err instanceof Error ? err.message : String(err);
-    setStatus(statusEl, message, "error");
+  } catch (error) {
+    status("audit-status", error.message, true);
   } finally {
-    submitBtn.disabled = false;
-  }
-}
-
-async function captureLiveBaseline() {
-  const domainInput = document.getElementById("domain-input");
-  const statusEl = document.getElementById("cutover-status");
-  const btn = document.getElementById("capture-baseline-btn");
-  const rawDomain = domainInput.value;
-
-  btn.disabled = true;
-  setStatus(statusEl, `Capturing live DNS snapshot for ${rawDomain.trim() || "(empty)"}...`);
-
-  try {
-    const resolver = createDohResolver();
-    const snapshot = await captureDnsSnapshot(rawDomain, { resolver });
-    document.getElementById("baseline-json").value = JSON.stringify(snapshot, null, 2);
-    renderCutoverDiff();
-    setStatus(
-      statusEl,
-      `Captured live baseline for ${snapshot.domain}. Edit target JSON and compare snapshots.`,
-      "ok",
-    );
-  } catch (err) {
-    setStatus(statusEl, err instanceof Error ? err.message : String(err), "error");
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-function init() {
-  const form = document.getElementById("audit-form");
-  const domainInput = document.getElementById("domain-input");
-  const copyCliBtn = document.getElementById("copy-cli-btn");
-  const copyCliStatus = document.getElementById("copy-cli-status");
-  const copyMdBtn = document.getElementById("copy-md-btn");
-  const copyMdStatus = document.getElementById("copy-md-status");
-  const captureBtn = document.getElementById("capture-baseline-btn");
-  const loadDemoBtn = document.getElementById("load-demo-btn");
-  const runDiffBtn = document.getElementById("run-diff-btn");
-
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void runLiveAudit(domainInput.value);
-  });
-
-  domainInput.addEventListener("input", () => {
-    updateCliCommand(domainInput.value);
-  });
-
-  for (const chip of document.querySelectorAll("[data-sample-domain]")) {
-    chip.addEventListener("click", () => {
-      const sample = chip.getAttribute("data-sample-domain") ?? "";
-      domainInput.value = sample;
-      void runLiveAudit(sample);
+    controls.forEach((control) => {
+      control.disabled = false;
     });
+    domainInput.readOnly = baseline.readOnly = target.readOnly = false;
   }
-
-  copyCliBtn.addEventListener("click", () => {
-    const cmd = document.getElementById("cli-command").textContent ?? "";
-    void copyText(cmd, copyCliStatus, "Copied CLI command.");
-  });
-
-  copyMdBtn.addEventListener("click", () => {
-    const md = document.getElementById("cutover-markdown").textContent ?? "";
-    void copyText(md, copyMdStatus, "Copied Markdown report.");
-  });
-
-  captureBtn.addEventListener("click", () => {
-    void captureLiveBaseline();
-  });
-
-  loadDemoBtn.addEventListener("click", () => {
-    loadDemoSnapshots();
-  });
-
-  runDiffBtn.addEventListener("click", () => {
-    renderCutoverDiff();
-  });
-
-  updateCliCommand(domainInput.value);
-  loadDemoSnapshots();
 }
 
-init();
+byId("audit-form").addEventListener("submit", run);
+domainInput.addEventListener("input", clearAudit);
+for (const sample of document.querySelectorAll("[data-sample-domain]")) {
+  sample.addEventListener("click", () => {
+    domainInput.value = sample.dataset.sampleDomain;
+    byId("audit-form").requestSubmit();
+  });
+}
+for (const diff of [false, true]) {
+  byId(diff ? "diff-mode" : "audit-mode").addEventListener("click", () => {
+    if (cutover.hidden !== diff) return;
+    history.replaceState(null, "", diff ? "#cutover" : "#audit");
+    setMode(diff);
+  });
+}
+expand.addEventListener("click", () => {
+  const open = !!records.querySelector("details:not([open])");
+  for (const row of records.children) row.open = open;
+});
+records.addEventListener(
+  "toggle",
+  () => {
+    expand.textContent = records.querySelector("details:not([open])") ? "Expand all" : "Collapse all";
+  },
+  true,
+);
+baseline.addEventListener("input", resetDiff);
+target.addEventListener("input", resetDiff);
+byId("load-demo-btn").addEventListener("click", () => {
+  if (
+    (baseline.value === exampleBaseline && target.value === exampleTarget) ||
+    window.confirm("Replace both snapshots with the example data?")
+  )
+    loadExample();
+});
+byId("run-diff-btn").addEventListener("click", () => compare());
+enableCopy("copy-cli-btn", "cli-command", "copy-cli-status");
+enableCopy("copy-md-btn", "cutover-markdown", "copy-md-status");
+loadExample();
+setMode(["#cutover", "#snapshots"].includes(location.hash));

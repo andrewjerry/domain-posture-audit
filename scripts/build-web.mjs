@@ -7,7 +7,17 @@ const WEB_DIR = path.join(ROOT, "web");
 const OUT_DIR = path.join(ROOT, "dist-web");
 const OUT_LIB_DIR = path.join(OUT_DIR, "lib");
 
-const WEB_ASSETS = ["index.html", "styles.css", "app.js"];
+const WEB_ASSETS = [
+  "index.html",
+  "styles.css",
+  "app.js",
+  "aj.svg",
+  "globe.png",
+  "fonts/archivo.woff2",
+  "fonts/plex-mono.woff2",
+  "fonts/archivo.txt",
+  "fonts/plex-mono.txt",
+];
 const EXCLUDED_FILES = new Set(["cli.js"]);
 
 await rm(OUT_DIR, { recursive: true, force: true });
