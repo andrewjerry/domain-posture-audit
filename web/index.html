@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://cloudflare-dns.com; base-uri 'none'; form-action 'none'"
+    />
+    <title>domain-posture-audit | Browser DoH Audit &amp; Cutover Diff</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <div>
+          <h1>domain-posture-audit</h1>
+          <p class="subtitle">
+            Browser-direct DNS, email auth, and cutover diff utility.
+          </p>
+        </div>
+        <nav class="header-links" aria-label="Project links">
+          <a href="https://github.com/andrewjerry/domain-posture-audit">GitHub</a>
+          <a href="https://www.npmjs.com/package/domain-posture-audit">npm</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container">
+      <p class="privacy-note">
+        Queries Cloudflare DoH directly from your browser. No backend proxy.
+        HTTP header, redirect, RDAP, and TLS socket checks require the Node CLI because of browser CORS and socket limits.
+      </p>
+
+      <section class="panel" aria-labelledby="audit-heading">
+        <div class="panel-header">
+          <h2 id="audit-heading">1. Live DNS &amp; Email Audit</h2>
+          <p class="panel-desc">
+            Runs <code>auditDomain(domain, { includeHttp: false, includeRdap: false })</code> against
+            <code>cloudflare-dns.com/dns-query</code>.
+          </p>
+        </div>
+
+        <form id="audit-form" class="audit-form" novalidate>
+          <label for="domain-input" class="sr-only">Public domain</label>
+          <input
+            id="domain-input"
+            name="domain"
+            type="text"
+            value="example.com"
+            placeholder="example.com"
+            autocomplete="off"
+            spellcheck="false"
+            inputmode="url"
+          />
+          <button id="audit-submit" type="submit" class="btn btn-primary">Audit</button>
+        </form>
+
+        <div class="sample-row" aria-label="Sample domains">
+          <span class="sample-label">Try:</span>
+          <button type="button" class="btn btn-chip" data-sample-domain="example.com">example.com</button>
+          <button type="button" class="btn btn-chip" data-sample-domain="github.com">github.com</button>
+          <button type="button" class="btn btn-chip" data-sample-domain="localhost">localhost (refused)</button>
+        </div>
+
+        <div id="audit-status" class="status" role="status" aria-live="polite">
+          Enter a public domain and click Audit to query live DNS records.
+        </div>
+
+        <div id="audit-results" class="results" hidden>
+          <div id="audit-metrics" class="metric-grid" aria-label="DNS summary"></div>
+          <div id="audit-meta" class="meta-grid"></div>
+          <div>
+            <h3>Findings</h3>
+            <ul id="audit-findings" class="findings-list"></ul>
+          </div>
+        </div>
+
+        <div class="cli-box">
+          <div class="cli-box-header">
+            <span>Full Node CLI check (adds TLS, HTTP headers, redirects, RDAP)</span>
+            <button id="copy-cli-btn" type="button" class="btn btn-small">Copy</button>
+          </div>
+          <pre class="code-block"><code id="cli-command">npx domain-posture-audit audit example.com --fail-on high</code></pre>
+          <span id="copy-cli-status" class="copy-status" role="status" aria-live="polite"></span>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="cutover-heading">
+        <div class="panel-header">
+          <h2 id="cutover-heading">2. DNS Cutover Diff</h2>
+          <p class="panel-desc">
+            Compares a baseline snapshot against target DNS records using <code>diffDnsCutover</code> and
+            <code>renderDnsCutoverMarkdown</code>. Prefilled with a synthetic broken cutover (dropped MX and
+            <code>+all</code> SPF).
+          </p>
+        </div>
+
+        <div class="toolbar">
+          <button id="capture-baseline-btn" type="button" class="btn">Capture live baseline</button>
+          <button id="load-demo-btn" type="button" class="btn">Load broken cutover demo</button>
+          <button id="run-diff-btn" type="button" class="btn btn-primary">Compare snapshots</button>
+        </div>
+
+        <div id="cutover-status" class="status" role="status" aria-live="polite"></div>
+
+        <div class="editor-grid">
+          <div class="editor-pane">
+            <label for="baseline-json">Baseline snapshot JSON</label>
+            <textarea id="baseline-json" spellcheck="false" rows="16"></textarea>
+          </div>
+          <div class="editor-pane">
+            <label for="target-json">Target snapshot JSON</label>
+            <textarea id="target-json" spellcheck="false" rows="16"></textarea>
+          </div>
+        </div>
+
+        <p class="helper-note">
+          Matches the schema emitted by <code>npx domain-posture-audit snapshot &lt;domain&gt;</code>.
+          <code>emailSummary.spfRecords</code>, <code>dmarcRecords</code>, and <code>dkimSelectors</code> drive the email checks.
+        </p>
+
+        <div id="cutover-results" class="results" hidden>
+          <div id="cutover-banner" class="diff-banner"></div>
+          <div>
+            <h3>Checks</h3>
+            <ul id="cutover-checks" class="findings-list"></ul>
+          </div>
+          <div id="cutover-web-changes-wrap" hidden>
+            <h3>Web / Nameserver / Policy Changes</h3>
+            <ul id="cutover-web-changes" class="plain-list"></ul>
+          </div>
+          <div class="cli-box">
+            <div class="cli-box-header">
+              <span>Markdown report</span>
+              <button id="copy-md-btn" type="button" class="btn btn-small">Copy Markdown</button>
+            </div>
+            <pre class="code-block"><code id="cutover-markdown"></code></pre>
+            <span id="copy-md-status" class="copy-status" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <p>
+          Licensed under the
+          <a href="https://github.com/andrewjerry/domain-posture-audit/blob/main/LICENSE">Apache License 2.0</a>.
+          Runs strictly client-side with zero runtime dependencies.
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>

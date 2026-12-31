@@ -7,6 +7,8 @@
 
 Zero-dependency TypeScript library and CLI for auditing external domain DNS, email authentication, RDAP, HTTP header/redirect hygiene, TLS certificates, and pre/post-cutover DNS snapshots in Node.js and Worker runtimes.
 
+Try the [browser DoH audit and cutover diff tool](https://andrewjerry.github.io/domain-posture-audit/). It queries Cloudflare DoH directly from your browser with no backend proxy for DNS/email posture and snapshot diffs; use the CLI below when you also need HTTP, RDAP, and TLS socket checks.
+
 ## Quickstart
 
 ```sh
